@@ -17,7 +17,7 @@ use crate::{
     },
 };
 use monte_core::venue_capabilities::{
-    FilledTotal, ModifySupport, VenueCapabilities, modify_total_rule,
+    FilledTotal, ModifySupport, VenueCapabilities, child_cancel_reaches_parent, modify_total_rule,
     venue_capabilities_for_instrument,
 };
 use monte_core::{InstrumentId, InternalOrderId, OrderId, Side, Timestamp, VenueOrderId};
@@ -53,6 +53,9 @@ struct PendingCancel {
     visible_timestamp: Timestamp,
     sequence: u64,
     cancel: GenericCancel,
+    /// Sent for the new order of a modify the venue then refused, so it now
+    /// names the old order, whose own cancel the strategy never requested.
+    child_refused: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +178,7 @@ pub struct OrderBookExchangeSimulator {
     /// capability table, so a simulated venue answers as the live one does.
     capabilities: VenueCapabilities,
     modify_total_rule: Option<FilledTotal>,
+    child_cancel_reaches_parent: bool,
     queue_model: QueueModel,
     /// The venue's levels, on a level venue. Empty otherwise.
     level_book: LevelBook,
@@ -235,6 +239,7 @@ impl OrderBookExchangeSimulator {
         Self {
             capabilities: venue_capabilities_for_instrument(&instrument),
             modify_total_rule: modify_total_rule(&instrument),
+            child_cancel_reaches_parent: child_cancel_reaches_parent(&instrument),
             removes_stale_orders: exchange.is_order_by_order(),
             lighter_account_type,
             last_fifo_visible_timestamp: [0; 2],
@@ -439,6 +444,7 @@ impl OrderBookExchangeSimulator {
                 visible_timestamp,
                 sequence,
                 cancel,
+                child_refused: false,
             });
         } else {
             let reject_reason = self.gone_order_cancel_reject_reason(&cancel.local_order_id);
@@ -2013,6 +2019,29 @@ impl OrderBookExchangeSimulator {
             return;
         }
 
+        if pending.child_refused {
+            // The refused modify put the old order back to resting, and only
+            // an order being canceled can take a `CancelAccepted`.
+            if let Some(order) = self.live_orders.remove(&pending.cancel.local_order_id) {
+                if self.retain_logs {
+                    self.order_log.push(SimulatedOrderLogRecord::expired(
+                        pending.visible_timestamp,
+                        &order,
+                        "canceled_with_refused_child",
+                    ));
+                }
+                self.emit(
+                    OrderEvent::Expired {
+                        timestamp: pending.visible_timestamp,
+                        internal_order_id: pending.cancel.local_order_id,
+                        transaction_hash: None,
+                    },
+                    Some(order.post_only),
+                );
+            }
+            return;
+        }
+
         if let Some(order) = self.live_orders.remove(&pending.cancel.local_order_id) {
             if self.retain_logs {
                 self.order_log
@@ -2094,7 +2123,16 @@ impl OrderBookExchangeSimulator {
                     ));
             }
             if self.capabilities.rejected_modify_keeps_parent && !total_cancels {
-                self.remove_pending_cancels_for(&replacement.child);
+                if self.child_cancel_reaches_parent {
+                    for pending in &mut self.pending_cancels {
+                        if pending.cancel.local_order_id == replacement.child {
+                            pending.cancel.local_order_id = replacement.parent.clone();
+                            pending.child_refused = true;
+                        }
+                    }
+                } else {
+                    self.remove_pending_cancels_for(&replacement.child);
+                }
                 let [parent_event, child_event] =
                     replacement.rejected(timestamp, reject_reason.execution_reason(), None);
                 self.emit(parent_event, None);

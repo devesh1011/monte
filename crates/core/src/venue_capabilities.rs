@@ -566,9 +566,33 @@ pub fn modify_total_rule(instrument: &InstrumentId) -> Option<FilledTotal> {
     }
 }
 
+/// Whether a cancel sent for the new order of an unanswered modify ends the
+/// old order when the venue refuses the modify. QFEX's adapter sends that
+/// cancel by the client order ID both orders share, so it reaches whichever
+/// rests. OKX's adapter holds it back until the modify is answered.
+pub fn child_cancel_reaches_parent(instrument: &InstrumentId) -> bool {
+    instrument.as_str().starts_with("QFEX.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_qfex_child_cancels_reach_the_parent() {
+        for (instrument, reaches) in [
+            ("QFEX.AAPLUSDP", true),
+            ("OKX.BTCUSDTP", false),
+            ("KALSHI.TEST", false),
+            ("BASED.BTCUSDP", false),
+        ] {
+            assert_eq!(
+                child_cancel_reaches_parent(&instrument.into()),
+                reaches,
+                "{instrument}"
+            );
+        }
+    }
 
     #[test]
     fn modifies_that_name_a_total_quantity() {

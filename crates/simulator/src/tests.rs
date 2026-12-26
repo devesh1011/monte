@@ -4,6 +4,7 @@ mod shuffled_trades;
 
 use super::*;
 use crate::util::opposite_side;
+use monte_actors::OrderIntent;
 use monte_core::{
     ActorId, InstrumentId, InternalOrderId, OrderId, OrderType, Side, TimeInForce, Timestamp,
     VenueOrderId,
@@ -11,7 +12,7 @@ use monte_core::{
 use monte_engine::{BookSnapshot, CrystalSourceEventType, KuruTradeOrderUpdate, MarketDataUpdate};
 use monte_execution::{
     CancelOrderRequest, ExecutionVenue, FillLiquidity, Gateway, GenericCancel, GenericOrder,
-    GenericReplace, ORDER_ALREADY_FILLED_REASON, OrderEvent, OrderRequest,
+    GenericReplace, ORDER_ALREADY_FILLED_REASON, OrderEvent, OrderManager, OrderRequest,
     REPLACED_ORDER_GONE_REASON, ReplaceOrderRequest, SubmitOrderRequest,
 };
 use monte_feed::{
@@ -2457,6 +2458,113 @@ fn qfex_refuses_to_modify_a_partially_filled_order() {
     let s = amend_with_parent_fill(instrument, config, 25, 7.);
     assert!(s.live_order(&"parent".into()).is_none());
     assert!(s.live_order(&"child".into()).is_some());
+}
+
+/// QFEX cancels the new order of an unanswered modify by the client order ID
+/// it shares with its parent, so a refused modify leaves the cancel to end the
+/// parent. OKX holds the cancel back, so there the parent keeps resting.
+#[test]
+fn a_cancel_of_a_refused_qfex_modify_ends_the_parent() {
+    // The modify is refused for a partial fill, then for crossing the ask.
+    for (instrument, trade, price, ends) in [
+        ("QFEX.AAPLUSDP", true, 0.51, true),
+        ("QFEX.AAPLUSDP", false, 0.60, true),
+        ("OKX.BTCUSDTP", false, 0.60, false),
+    ] {
+        let mut s = OrderBookExchangeSimulator::new(
+            instrument,
+            OrderBookExchangeSimulatorConfig::new(0, 10),
+        );
+        s.on_book_snapshot(&BookSnapshot::new(
+            MS,
+            instrument,
+            vec![FeedBookLevel::aggregate(0.40, 15.)],
+            vec![FeedBookLevel::aggregate(0.60, 3.)],
+        ));
+        // The order manager must accept every event the simulator emits.
+        let mut manager = OrderManager::new("Strategy:test");
+        let actor_id = ActorId::from("Quoter:q1");
+        let request = |manager: &mut OrderManager, intent, at| {
+            manager.apply_intents([intent], at).unwrap().remove(0)
+        };
+        let deliver = |s: &mut OrderBookExchangeSimulator, manager: &mut OrderManager, at| {
+            s.advance_to(at);
+            let events = s.poll_events_until(at);
+            for event in &events {
+                manager.apply_order_event(event.clone()).unwrap();
+            }
+            events
+        };
+
+        let submit = OrderIntent::SubmitLimit {
+            actor_id: actor_id.clone(),
+            instrument: instrument.into(),
+            side: Side::Buy,
+            price: 0.50,
+            quantity: 10.,
+            post_only: true,
+        };
+        let OrderRequest::Submit(submit) = request(&mut manager, submit, 2 * MS) else {
+            panic!("expected a submit");
+        };
+        let parent = submit.internal_order_id.clone();
+        s.submit_generic(2 * MS, GenericOrder::from(&submit))
+            .unwrap();
+        deliver(&mut s, &mut manager, 3 * MS);
+
+        let modify = OrderIntent::ModifyLimit {
+            actor_id: actor_id.clone(),
+            instrument: instrument.into(),
+            side: Side::Buy,
+            price,
+            quantity: 10.,
+        };
+        let OrderRequest::Replace(modify) = request(&mut manager, modify, 10 * MS) else {
+            panic!("expected a modify");
+        };
+        let child = modify.submit.internal_order_id.clone();
+        s.replace_generic(10 * MS, GenericReplace::from(&modify), true)
+            .unwrap();
+        if trade {
+            level_trade(&mut s, 12 * MS, Side::Sell, 0.50, 3.);
+        }
+
+        let cancel = OrderIntent::Cancel {
+            actor_id,
+            instrument: instrument.into(),
+            side: Side::Buy,
+        };
+        let OrderRequest::Cancel(cancel) = request(&mut manager, cancel, 15 * MS) else {
+            panic!("expected a cancel");
+        };
+        assert_eq!(cancel.internal_order_id, child);
+        s.cancel_generic(15 * MS, GenericCancel::from(&cancel))
+            .unwrap();
+
+        // The modify is refused at 20 ms; the cancel arrives at 25 ms.
+        deliver(&mut s, &mut manager, 24 * MS);
+        assert!(s.live_order(&parent).is_some());
+        assert!(s.live_order(&child).is_none());
+        let events = deliver(&mut s, &mut manager, 25 * MS);
+        assert_eq!(
+            s.live_order(&parent).is_none(),
+            ends,
+            "{instrument} at {price}"
+        );
+        if ends {
+            // The refusal left the parent resting with no cancel of its own.
+            assert!(
+                matches!(
+                    &events[..],
+                    [OrderEvent::Expired { timestamp, internal_order_id, .. }]
+                        if *timestamp == 25 * MS && *internal_order_id == parent
+                ),
+                "{events:?}"
+            );
+        } else {
+            assert!(events.is_empty(), "{events:?}");
+        }
+    }
 }
 
 #[test]

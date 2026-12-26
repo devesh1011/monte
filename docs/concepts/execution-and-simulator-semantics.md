@@ -409,6 +409,12 @@ If a modify reaches QFEX after its order has partially filled, the simulator
 rejects it as an unexpected reject and the parent keeps resting. Repeated
 rejects can block a side under the
 [submit-reject policy](../architecture/prod-strategy-architecture.md#submit-rejects).
+If the fill is already known, the live adapter refuses the modify before
+sending it. The simulator refuses it one modify latency later.
+
+If the Strategy cancels the child before QFEX refuses the modify, the cancel
+ends the parent when it arrives, because the two share a client order ID. The
+parent then ends as `Expired`, since the Strategy never canceled it directly.
 
 Based has an additional instrument check that rules out Spot. For venues
 without an order adapter the capability table defaults to allowing modifies.
