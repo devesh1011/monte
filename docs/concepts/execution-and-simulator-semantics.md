@@ -412,7 +412,7 @@ rejects can block a side under the
 If the fill is already known, the live adapter refuses the modify before
 sending it. The simulator refuses it one modify latency later.
 
-If the Strategy cancels the child before QFEX refuses the modify, the cancel
+If the Strategy cancels the child before it learns of the refusal, the cancel
 ends the parent when it arrives, because the two share a client order ID. The
 parent then ends as `Expired`, since the Strategy never canceled it directly.
 

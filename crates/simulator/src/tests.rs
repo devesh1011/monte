@@ -2465,16 +2465,24 @@ fn qfex_refuses_to_modify_a_partially_filled_order() {
 /// parent. OKX holds the cancel back, so there the parent keeps resting.
 #[test]
 fn a_cancel_of_a_refused_qfex_modify_ends_the_parent() {
-    // The modify is refused for a partial fill, then for crossing the ask.
-    for (instrument, trade, price, ends) in [
-        ("QFEX.AAPLUSDP", true, 0.51, true),
-        ("QFEX.AAPLUSDP", false, 0.60, true),
-        ("OKX.BTCUSDTP", false, 0.60, false),
+    // The modify is refused at 20 ms, for a partial fill, then for crossing
+    // the ask. The cancel is sent before that, or after it but before the
+    // refusal reaches the strategy at 26 ms.
+    let config = OrderBookExchangeSimulatorConfig::new(0, 10);
+    for (instrument, trade, price, reply_ms, cancel_ms, ends) in [
+        ("QFEX.AAPLUSDP", true, 0.51, 0, 15, true),
+        ("QFEX.AAPLUSDP", false, 0.60, 0, 15, true),
+        ("QFEX.AAPLUSDP", true, 0.51, 6, 15, true),
+        ("QFEX.AAPLUSDP", true, 0.51, 6, 25, true),
+        ("QFEX.AAPLUSDP", false, 0.60, 6, 25, true),
+        ("OKX.BTCUSDTP", false, 0.60, 0, 15, false),
     ] {
-        let mut s = OrderBookExchangeSimulator::new(
-            instrument,
-            OrderBookExchangeSimulatorConfig::new(0, 10),
-        );
+        let config = if reply_ms > 0 {
+            config.on_venue_time(reply_ms)
+        } else {
+            config
+        };
+        let mut s = OrderBookExchangeSimulator::new(instrument, config);
         s.on_book_snapshot(&BookSnapshot::new(
             MS,
             instrument,
@@ -2510,7 +2518,7 @@ fn a_cancel_of_a_refused_qfex_modify_ends_the_parent() {
         let parent = submit.internal_order_id.clone();
         s.submit_generic(2 * MS, GenericOrder::from(&submit))
             .unwrap();
-        deliver(&mut s, &mut manager, 3 * MS);
+        deliver(&mut s, &mut manager, 9 * MS);
 
         let modify = OrderIntent::ModifyLimit {
             actor_id: actor_id.clone(),
@@ -2534,30 +2542,40 @@ fn a_cancel_of_a_refused_qfex_modify_ends_the_parent() {
             instrument: instrument.into(),
             side: Side::Buy,
         };
-        let OrderRequest::Cancel(cancel) = request(&mut manager, cancel, 15 * MS) else {
+        deliver(&mut s, &mut manager, cancel_ms * MS);
+        let OrderRequest::Cancel(cancel) = request(&mut manager, cancel, cancel_ms * MS) else {
             panic!("expected a cancel");
         };
         assert_eq!(cancel.internal_order_id, child);
-        s.cancel_generic(15 * MS, GenericCancel::from(&cancel))
+        s.cancel_generic(cancel_ms * MS, GenericCancel::from(&cancel))
             .unwrap();
 
-        // The modify is refused at 20 ms; the cancel arrives at 25 ms.
-        deliver(&mut s, &mut manager, 24 * MS);
+        let arrives_ms = cancel_ms + 10;
+        deliver(&mut s, &mut manager, (arrives_ms - 1) * MS);
         assert!(s.live_order(&parent).is_some());
         assert!(s.live_order(&child).is_none());
-        let events = deliver(&mut s, &mut manager, 25 * MS);
+        s.advance_to(arrives_ms * MS);
         assert_eq!(
             s.live_order(&parent).is_none(),
             ends,
-            "{instrument} at {price}"
+            "{instrument} at {price}, canceled at {cancel_ms} ms"
         );
+        let mut events = deliver(&mut s, &mut manager, (arrives_ms + reply_ms) * MS);
+        // With delayed replies, the refusal can still be on its way.
+        events.retain(|event| {
+            !matches!(
+                event,
+                OrderEvent::CancelRejected { .. } | OrderEvent::Rejected { .. }
+            )
+        });
         if ends {
             // The refusal left the parent resting with no cancel of its own.
             assert!(
                 matches!(
                     &events[..],
                     [OrderEvent::Expired { timestamp, internal_order_id, .. }]
-                        if *timestamp == 25 * MS && *internal_order_id == parent
+                        if *timestamp == (arrives_ms + reply_ms) * MS
+                            && *internal_order_id == parent
                 ),
                 "{events:?}"
             );

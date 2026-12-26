@@ -179,6 +179,9 @@ pub struct OrderBookExchangeSimulator {
     capabilities: VenueCapabilities,
     modify_total_rule: Option<FilledTotal>,
     child_cancel_reaches_parent: bool,
+    /// The new and old order of each refused modify whose reply has yet to
+    /// reach the strategy, where [`child_cancel_reaches_parent`].
+    unreported_refusals: Vec<(InternalOrderId, InternalOrderId)>,
     queue_model: QueueModel,
     /// The venue's levels, on a level venue. Empty otherwise.
     level_book: LevelBook,
@@ -240,6 +243,7 @@ impl OrderBookExchangeSimulator {
             capabilities: venue_capabilities_for_instrument(&instrument),
             modify_total_rule: modify_total_rule(&instrument),
             child_cancel_reaches_parent: child_cancel_reaches_parent(&instrument),
+            unreported_refusals: Vec::new(),
             removes_stale_orders: exchange.is_order_by_order(),
             lighter_account_type,
             last_fifo_visible_timestamp: [0; 2],
@@ -413,8 +417,10 @@ impl OrderBookExchangeSimulator {
         cancel: GenericCancel,
     ) -> Result<SimulatedCancelRequest, ExecutionError> {
         let latency_ns = self.config.cancel_latency_ns(self.lighter_account_type);
-        let route = self.order_post_only(&cancel.local_order_id);
+        let refused_parent = self.unreported_refusal_parent(&cancel.local_order_id);
+        let route = self.order_post_only(refused_parent.as_ref().unwrap_or(&cancel.local_order_id));
         let reaches_venue = route.is_some()
+            || refused_parent.is_some()
             || (self.lighter_account_type.is_none()
                 && self
                     .unreported_order_event(&cancel.local_order_id)
@@ -440,11 +446,16 @@ impl OrderBookExchangeSimulator {
         }
         if reaches_venue {
             let sequence = self.next_sequence();
+            let child_refused = refused_parent.is_some();
+            let mut cancel = cancel;
+            if let Some(parent) = refused_parent {
+                cancel.local_order_id = parent;
+            }
             self.pending_cancels.push(PendingCancel {
                 visible_timestamp,
                 sequence,
                 cancel,
-                child_refused: false,
+                child_refused,
             });
         } else {
             let reject_reason = self.gone_order_cancel_reject_reason(&cancel.local_order_id);
@@ -2130,6 +2141,10 @@ impl OrderBookExchangeSimulator {
                             pending.child_refused = true;
                         }
                     }
+                    let mut refusals = std::mem::take(&mut self.unreported_refusals);
+                    refusals.retain(|(child, _)| self.unreported_order_event(child).is_some());
+                    refusals.push((replacement.child.clone(), replacement.parent.clone()));
+                    self.unreported_refusals = refusals;
                 } else {
                     self.remove_pending_cancels_for(&replacement.child);
                 }
@@ -2331,6 +2346,14 @@ impl OrderBookExchangeSimulator {
                 queued.event.internal_order_id() == id
                     && (self.lighter_account_type.is_none() || queued.terminal_post_only.is_some())
             })
+    }
+
+    /// The old order of a refused modify, while the strategy has yet to
+    /// receive the refusal and so may still cancel the new order `child`.
+    fn unreported_refusal_parent(&self, child: &InternalOrderId) -> Option<InternalOrderId> {
+        let (_, parent) = self.unreported_refusals.iter().find(|(id, _)| id == child)?;
+        self.unreported_order_event(child)?;
+        Some(parent.clone())
     }
 
     fn remove_pending_submission(
